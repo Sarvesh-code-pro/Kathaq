@@ -3,9 +3,12 @@ import path from 'path';
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
 import { hashPassword, sha256Hex } from '../security';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const DATA_DIR = IS_SERVERLESS ? path.join('/tmp', 'kathaq-data') : path.join(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'aurel-studio.db');
-const PRIVATE_STORAGE_DIR = path.join(process.cwd(), 'storage', 'private');
+const PRIVATE_STORAGE_DIR = IS_SERVERLESS
+  ? path.join('/tmp', 'kathaq-storage', 'private')
+  : path.join(process.cwd(), 'storage', 'private');
 
 export function getPrivateStorageDir(): string {
   if (!fs.existsSync(PRIVATE_STORAGE_DIR)) {

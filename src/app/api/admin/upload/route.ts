@@ -7,6 +7,7 @@ import { logActivity } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
 
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const PUBLIC_UPLOADS_DIR = path.join(process.cwd(), 'public', 'uploads');
 const PUBLIC_IMAGES_DIR = path.join(process.cwd(), 'public', 'images');
 const MAX_BYTES = (Number(process.env.MAX_UPLOAD_MB) || 25) * 1024 * 1024;
@@ -63,10 +64,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    fs.mkdirSync(PUBLIC_UPLOADS_DIR, { recursive: true });
     const rawName = typeof (entry as { name?: string }).name === 'string' ? (entry as { name: string }).name : 'image';
     const cleanName = sanitizeFilename(rawName.replace(/\.[^.]+$/, '')) || 'image';
     const diskName = `${Date.now()}-${cleanName}.${detected.ext}`;
+
+    // On Vercel serverless, upload directly to Supabase public Storage bucket when configured
+    if (IS_SERVERLESS && process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      const { getSupabaseAdminClient, PORTFOLIO_BUCKET } = await import('@/lib/supabase/server');
+      const sb = getSupabaseAdminClient();
+      const { error: upErr } = await sb.storage
+        .from(PORTFOLIO_BUCKET)
+        .upload(`uploads/${diskName}`, buffer, { contentType: detected.mime, upsert: true });
+      if (upErr) throw new Error(upErr.message);
+      const { data: pub } = sb.storage.from(PORTFOLIO_BUCKET).getPublicUrl(`uploads/${diskName}`);
+      return NextResponse.json({ url: pub.publicUrl, name: diskName, size: buffer.length }, { status: 201 });
+    }
+
+    fs.mkdirSync(PUBLIC_UPLOADS_DIR, { recursive: true });
     fs.writeFileSync(path.join(PUBLIC_UPLOADS_DIR, diskName), buffer);
 
     const url = `/uploads/${diskName}`;
