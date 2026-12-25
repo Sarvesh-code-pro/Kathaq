@@ -22,7 +22,16 @@ let dbInstance: Database | null = null;
 let initPromise: Promise<Database> | null = null;
 
 function getWasmBinaryPath(): string {
-  return path.join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
+  const candidates = [
+    path.join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
+    path.join(process.cwd(), 'public', 'vendor', 'sql-wasm.wasm'),
+    path.join('/var/task', 'public', 'vendor', 'sql-wasm.wasm'),
+    path.join('/var/task', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
 }
 
 export async function getDb(): Promise<Database> {
@@ -35,7 +44,12 @@ export async function getDb(): Promise<Database> {
     }
     if (!sqlPromise) {
       const wasmPath = getWasmBinaryPath();
-      const wasmBuf = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : undefined;
+      let wasmBuf: Buffer | undefined = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : undefined;
+      if (!wasmBuf && IS_SERVERLESS) {
+        const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || `https://${process.env.VERCEL_URL || 'kathaq.vercel.app'}`;
+        const r = await fetch(`${siteUrl}/vendor/sql-wasm.wasm`);
+        if (r.ok) wasmBuf = Buffer.from(await r.arrayBuffer());
+      }
       const wasmBinary = wasmBuf
         ? wasmBuf.buffer.slice(wasmBuf.byteOffset, wasmBuf.byteOffset + wasmBuf.byteLength)
         : undefined;

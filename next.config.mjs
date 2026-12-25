@@ -8,6 +8,9 @@ const nextConfig = {
   },
   experimental: {
     serverComponentsExternalPackages: ['sql.js'],
+    outputFileTracingIncludes: {
+      '/**': ['./node_modules/sql.js/dist/sql-wasm.wasm', './public/vendor/sql-wasm.wasm'],
+    },
   },
   headers: async () => [
     {
