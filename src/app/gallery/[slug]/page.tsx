@@ -1,7 +1,7 @@
 import React from 'react';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
-import { getDb, queryAll, queryOne, safeJsonParse } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { hasGalleryAccess } from '@/lib/auth';
 import { createSignedMediaUrl } from '@/lib/security';
 import { GalleryPasswordGate } from '@/components/gallery/GalleryPasswordGate';
@@ -16,12 +16,12 @@ export const metadata: Metadata = {
 };
 
 export default async function ClientGalleryPage({ params }: { params: { slug: string } }) {
-  const db = await getDb();
-  const row = queryOne<Record<string, unknown>>(
-    db,
-    `SELECT * FROM client_galleries WHERE slug = ?`,
-    [params.slug]
-  );
+  const sb = getSupabaseAdminClient();
+  const { data: row } = await sb
+    .from('client_galleries')
+    .select('*')
+    .eq('slug', params.slug)
+    .maybeSingle();
 
   if (!row) notFound();
 
@@ -59,33 +59,35 @@ export default async function ClientGalleryPage({ params }: { params: { slug: st
     );
   }
 
-  const albums = queryAll<AlbumRecord>(
-    db,
-    `SELECT a.*, (SELECT COUNT(*) FROM photographs p WHERE p.album_id = a.id) AS photo_count
-     FROM albums a WHERE a.gallery_id = ? ORDER BY a.sort_order ASC, a.id ASC`,
-    [galleryId]
-  );
+  const [{ data: albumRows }, { data: photoRows }, { data: favRows }, { data: selRows }] = await Promise.all([
+    sb.from('albums').select('*').eq('gallery_id', galleryId).order('sort_order', { ascending: true }),
+    sb.from('photographs').select('*').eq('gallery_id', galleryId).order('sort_order', { ascending: true }),
+    sb.from('favourites').select('photograph_id').eq('gallery_id', galleryId),
+    sb.from('photograph_selections').select('photograph_id, comment, purpose').eq('gallery_id', galleryId),
+  ]);
 
-  const photos: PhotographRecord[] = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT p.*,
-      CASE WHEN f.id IS NOT NULL THEN 1 ELSE 0 END AS is_favourite,
-      CASE WHEN s.id IS NOT NULL THEN 1 ELSE 0 END AS is_selected,
-      s.comment AS selection_comment,
-      s.purpose AS selection_purpose
-     FROM photographs p
-     LEFT JOIN favourites f ON f.photograph_id = p.id AND f.gallery_id = p.gallery_id
-     LEFT JOIN photograph_selections s ON s.photograph_id = p.id AND s.gallery_id = p.gallery_id
-     WHERE p.gallery_id = ?
-     ORDER BY p.sort_order ASC, p.id ASC`,
-    [galleryId]
-  ).map((p) => {
+  const favSet = new Set((favRows ?? []).map((f) => Number(f.photograph_id)));
+  const selMap = new Map((selRows ?? []).map((s) => [Number(s.photograph_id), s]));
+  const albumCounts = new Map<number, number>();
+  for (const p of photoRows ?? []) {
+    if (p.album_id) albumCounts.set(Number(p.album_id), (albumCounts.get(Number(p.album_id)) ?? 0) + 1);
+  }
+
+  const albums: AlbumRecord[] = (albumRows ?? []).map((a) => ({
+    ...(a as unknown as AlbumRecord),
+    photo_count: albumCounts.get(Number(a.id)) ?? 0,
+  }));
+
+  const photos: PhotographRecord[] = (photoRows ?? []).map((p) => {
     const pid = Number(p.id);
+    const sel = selMap.get(pid);
     return {
       ...(p as unknown as PhotographRecord),
-      ai_tags: safeJsonParse<string[]>(p.ai_tags, []),
-      is_favourite: Boolean(p.is_favourite),
-      is_selected: Boolean(p.is_selected),
+      ai_tags: Array.isArray(p.ai_tags) ? (p.ai_tags as string[]) : [],
+      is_favourite: favSet.has(pid),
+      is_selected: Boolean(sel),
+      selection_comment: sel?.comment ?? '',
+      selection_purpose: (sel?.purpose as 'album' | 'print' | 'retouch') ?? 'album',
       preview_url: createSignedMediaUrl(pid, galleryId, {
         ttlSeconds: 3600,
         watermark: Boolean(row.watermark_enabled),

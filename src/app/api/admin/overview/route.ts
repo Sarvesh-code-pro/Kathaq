@@ -1,64 +1,55 @@
-import { NextResponse } from 'next/server';
-import { getDb, queryAll, queryOne, safeJsonParse } from '@/lib/db';
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { requireRole } from '@/lib/auth';
 
-export async function GET() {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+export const dynamic = 'force-dynamic';
+
+export async function GET(req: NextRequest) {
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const db = await getDb();
-  const totalEnquiries = queryOne<{ c: number }>(db, `SELECT COUNT(*) AS c FROM enquiries`)?.c ?? 0;
-  const newEnquiries = queryOne<{ c: number }>(db, `SELECT COUNT(*) AS c FROM enquiries WHERE status = 'new'`)?.c ?? 0;
-  const upcomingEvents = queryOne<{ c: number }>(
-    db,
-    `SELECT COUNT(*) AS c FROM bookings WHERE event_date >= date('now') AND status != 'cancelled'`
-  )?.c ?? 0;
-  const confirmedBookings = queryOne<{ c: number }>(
-    db,
-    `SELECT COUNT(*) AS c FROM bookings WHERE status = 'confirmed'`
-  )?.c ?? 0;
-  const activeGalleries = queryOne<{ c: number }>(
-    db,
-    `SELECT COUNT(*) AS c FROM client_galleries WHERE status = 'active'`
-  )?.c ?? 0;
-  const publishedProjects = queryOne<{ c: number }>(
-    db,
-    `SELECT COUNT(*) AS c FROM portfolio_projects WHERE status = 'published'`
-  )?.c ?? 0;
-  const storageBytes = queryOne<{ s: number }>(
-    db,
-    `SELECT COALESCE(SUM(size_bytes), 0) AS s FROM photographs`
-  )?.s ?? 0;
-  const totalPhotos = queryOne<{ c: number }>(db, `SELECT COUNT(*) AS c FROM photographs`)?.c ?? 0;
+  const sb = getSupabaseAdminClient();
+  const today = new Date().toISOString().slice(0, 10);
 
-  const recentActivity = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM activity_logs ORDER BY created_at DESC, id DESC LIMIT 12`
-  ).map((r) => ({ ...r, metadata: safeJsonParse(r.metadata, {}) }));
-
-  const upcomingList = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM bookings WHERE event_date >= date('now') AND status != 'cancelled' ORDER BY event_date ASC LIMIT 6`
-  );
-
-  const recentEnquiries = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT id, name, event_type, location, event_date, status, estimated_budget, created_at FROM enquiries ORDER BY created_at DESC LIMIT 5`
-  );
-
-  return NextResponse.json({
-    metrics: {
-      totalEnquiries,
-      newEnquiries,
-      upcomingEvents,
-      confirmedBookings,
-      activeGalleries,
-      publishedProjects,
-      storageBytes,
-      totalPhotos,
-    },
+  const [
+    enquiriesAll,
+    enquiriesNew,
+    upcomingBookings,
+    confirmedBookings,
+    activeGalleries,
+    publishedProjects,
+    photosMeta,
     recentActivity,
     upcomingList,
     recentEnquiries,
+  ] = await Promise.all([
+    sb.from('enquiries').select('*', { count: 'exact', head: true }),
+    sb.from('enquiries').select('*', { count: 'exact', head: true }).eq('status', 'new'),
+    sb.from('bookings').select('*', { count: 'exact', head: true }).gte('event_date', today).neq('status', 'cancelled'),
+    sb.from('bookings').select('*', { count: 'exact', head: true }).eq('status', 'confirmed'),
+    sb.from('client_galleries').select('*', { count: 'exact', head: true }).eq('status', 'active'),
+    sb.from('portfolio_projects').select('*', { count: 'exact', head: true }).eq('status', 'published'),
+    sb.from('photographs').select('size_bytes'),
+    sb.from('activity_logs').select('*').order('created_at', { ascending: false }).limit(12),
+    sb.from('bookings').select('*').gte('event_date', today).neq('status', 'cancelled').order('event_date', { ascending: true }).limit(6),
+    sb.from('enquiries').select('id, name, event_type, location, event_date, status, estimated_budget, created_at').order('created_at', { ascending: false }).limit(5),
+  ]);
+
+  const storageBytes = (photosMeta.data ?? []).reduce((acc, p) => acc + Number(p.size_bytes || 0), 0);
+
+  return NextResponse.json({
+    metrics: {
+      totalEnquiries: enquiriesAll.count ?? 0,
+      newEnquiries: enquiriesNew.count ?? 0,
+      upcomingEvents: upcomingBookings.count ?? 0,
+      confirmedBookings: confirmedBookings.count ?? 0,
+      activeGalleries: activeGalleries.count ?? 0,
+      publishedProjects: publishedProjects.count ?? 0,
+      storageBytes,
+      totalPhotos: photosMeta.data?.length ?? 0,
+    },
+    recentActivity: recentActivity.data ?? [],
+    upcomingList: upcomingList.data ?? [],
+    recentEnquiries: recentEnquiries.data ?? [],
   });
 }

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, queryAll, queryOne, execSql, safeJsonParse } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { checkRateLimit, getClientIp, sanitizePlain } from '@/lib/security';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/audit';
+
+export const dynamic = 'force-dynamic';
 
 const enquirySchema = z.object({
   name: z.string().min(2, 'Please share your name.').max(160),
@@ -18,24 +20,20 @@ const enquirySchema = z.object({
 });
 
 export async function GET(req: NextRequest) {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
   const status = req.nextUrl.searchParams.get('status');
   const q = req.nextUrl.searchParams.get('q')?.trim().toLowerCase() ?? '';
 
-  let sql = `SELECT * FROM enquiries`;
-  const params: (string | number | null)[] = [];
-  if (status && status !== 'all') {
-    sql += ` WHERE status = ?`;
-    params.push(status);
-  }
-  sql += ` ORDER BY created_at DESC, id DESC`;
+  let query = sb.from('enquiries').select('*').order('created_at', { ascending: false });
+  if (status && status !== 'all') query = query.eq('status', status);
 
-  let rows: Record<string, unknown>[] = queryAll<Record<string, unknown>>(db, sql, params).map((r) => ({
+  const { data } = await query;
+  let rows = (data ?? []).map((r) => ({
     ...r,
-    required_services: safeJsonParse<string[]>(r.required_services, []),
+    required_services: Array.isArray(r.required_services) ? (r.required_services as string[]) : [],
   }));
 
   if (q) {
@@ -49,21 +47,12 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const ip = getClientIp(req.headers);
-  const limit = checkRateLimit(`enquiry:${ip}`, 8, 60_000);
+  const limit = checkRateLimit(`enquiry:${ip}`, 10, 60_000);
   if (!limit.allowed) {
-    return NextResponse.json(
-      { error: 'Too many submissions. Please try again shortly.' },
-      { status: 429 }
-    );
+    return NextResponse.json({ error: 'Too many submissions. Please try again shortly.' }, { status: 429 });
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON payload.' }, { status: 400 });
-  }
-
+  const body = await req.json().catch(() => null);
   const parsed = enquirySchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -72,60 +61,59 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const data = parsed.data;
-  const db = await getDb();
-  const cleanEmail = sanitizePlain(data.email, 180).toLowerCase();
-  const cleanName = sanitizePlain(data.name, 160);
-  const cleanPhone = sanitizePlain(data.phone, 60);
-  const cleanEventType = sanitizePlain(data.event_type, 120);
-  const cleanLocation = sanitizePlain(data.location, 180);
-  const cleanBudget = sanitizePlain(data.estimated_budget, 80);
-  const cleanMessage = sanitizePlain(data.message, 3000);
-  const cleanDate = sanitizePlain(data.event_date, 40) || null;
-  const services = data.required_services.map((s) => sanitizePlain(s, 100)).filter(Boolean);
+  const d = parsed.data;
+  const sb = getSupabaseAdminClient();
+  const cleanEmail = sanitizePlain(d.email, 180).toLowerCase();
+  const cleanName = sanitizePlain(d.name, 160);
+  const cleanPhone = sanitizePlain(d.phone, 60);
+  const cleanEventType = sanitizePlain(d.event_type, 120);
+  const cleanLocation = sanitizePlain(d.location, 180);
+  const cleanBudget = sanitizePlain(d.estimated_budget, 80);
+  const cleanMessage = sanitizePlain(d.message, 3000);
+  const cleanDate = sanitizePlain(d.event_date, 40) || null;
+  const services = d.required_services.map((s) => sanitizePlain(s, 100)).filter(Boolean);
 
-  // Upsert / link client record
-  let client = queryOne<{ id: number }>(db, `SELECT id FROM clients WHERE LOWER(email) = LOWER(?)`, [cleanEmail]);
+  let { data: client } = await sb.from('clients').select('id').ilike('email', cleanEmail).maybeSingle();
   if (!client) {
-    const res = execSql(
-      db,
-      `INSERT INTO clients (full_name, email, phone, location, source) VALUES (?, ?, ?, ?, 'website')`,
-      [cleanName, cleanEmail, cleanPhone || null, cleanLocation || null]
-    );
-    client = { id: res.lastInsertRowId };
+    const { data: created } = await sb.from('clients').insert({
+      full_name: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone || null,
+      location: cleanLocation || null,
+      source: 'website',
+    }).select('id').single();
+    client = created;
   }
 
-  const inserted = execSql(
-    db,
-    `INSERT INTO enquiries (
-      client_id, name, email, phone, event_type, event_date, location,
-      required_services, estimated_budget, message, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
-    [
-      client.id,
-      cleanName,
-      cleanEmail,
-      cleanPhone || null,
-      cleanEventType,
-      cleanDate,
-      cleanLocation || null,
-      JSON.stringify(services),
-      cleanBudget || null,
-      cleanMessage || null,
-    ]
-  );
+  const { data: inserted, error } = await sb.from('enquiries').insert({
+    client_id: client?.id ?? null,
+    name: cleanName,
+    email: cleanEmail,
+    phone: cleanPhone || null,
+    event_type: cleanEventType,
+    event_date: cleanDate,
+    location: cleanLocation || null,
+    required_services: services,
+    estimated_budget: cleanBudget || null,
+    message: cleanMessage || null,
+    status: 'new',
+  }).select('id').single();
+
+  if (error || !inserted) {
+    return NextResponse.json({ error: error?.message || 'Unable to submit enquiry' }, { status: 500 });
+  }
 
   await logActivity({
     actorLabel: cleanName,
     action: 'enquiry.created',
     entityType: 'enquiry',
-    entityId: inserted.lastInsertRowId,
+    entityId: inserted.id,
     metadata: { event_type: cleanEventType, location: cleanLocation },
     ipAddress: ip,
   });
 
   return NextResponse.json(
-    { id: inserted.lastInsertRowId, message: 'Thank you. Our studio will respond within 24 hours.' },
+    { id: inserted.id, message: 'Thank you. Our studio will respond within 24 hours.' },
     { status: 201 }
   );
 }

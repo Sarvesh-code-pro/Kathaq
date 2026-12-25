@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, execSql, queryAll, queryOne, safeJsonParse } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { getAllProjects, invalidatePublicCache } from '@/lib/queries';
 import { requireRole } from '@/lib/auth';
 import { sanitizePlain, slugify } from '@/lib/security';
 import { logActivity } from '@/lib/audit';
+
+export const dynamic = 'force-dynamic';
 
 const projectSchema = z.object({
   title: z.string().min(2).max(180),
@@ -26,30 +28,31 @@ const projectSchema = z.object({
 });
 
 export async function GET(req: NextRequest) {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const idParam = req.nextUrl.searchParams.get('id');
   if (idParam) {
     const id = Number(idParam);
-    const db = await getDb();
-    const row = queryOne<Record<string, unknown>>(db, `SELECT * FROM portfolio_projects WHERE id = ?`, [id]);
+    const sb = getSupabaseAdminClient();
+    const { data: row } = await sb.from('portfolio_projects').select('*').eq('id', id).maybeSingle();
     if (!row) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    const media = queryAll<Record<string, unknown>>(
-      db,
-      `SELECT * FROM project_media WHERE project_id = ? ORDER BY sort_order ASC, id ASC`,
-      [id]
-    ).map((m) => ({
-      ...m,
-      ai_tags: safeJsonParse<string[]>(m.ai_tags, []),
-    }));
+    const { data: media } = await sb
+      .from('project_media')
+      .select('*')
+      .eq('project_id', id)
+      .order('sort_order', { ascending: true })
+      .order('id', { ascending: true });
     return NextResponse.json({
       project: {
         ...row,
         is_featured: Boolean(row.is_featured),
-        editorial_body: safeJsonParse(row.editorial_body, []),
-        tags: safeJsonParse(row.tags, []),
-        media,
+        editorial_body: Array.isArray(row.editorial_body) ? row.editorial_body : [],
+        tags: Array.isArray(row.tags) ? row.tags : [],
+        media: (media ?? []).map((m) => ({
+          ...m,
+          ai_tags: Array.isArray(m.ai_tags) ? m.ai_tags : [],
+        })),
       },
     });
   }
@@ -59,7 +62,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const body = await req.json().catch(() => null);
@@ -67,46 +70,47 @@ export async function POST(req: NextRequest) {
   if (!parsed.success) return NextResponse.json({ error: 'Invalid project payload' }, { status: 400 });
 
   const d = parsed.data;
-  const db = await getDb();
-  let slug = slugify(d.title);
-  if (queryOne(db, `SELECT id FROM portfolio_projects WHERE slug = ?`, [slug])) {
-    slug = `${slug}-${Math.floor(Math.random() * 900 + 100)}`;
-  }
+  const sb = getSupabaseAdminClient();
+  let slug = slugify(d.title) || `story-${Date.now()}`;
+  const { data: existing } = await sb.from('portfolio_projects').select('id').eq('slug', slug).maybeSingle();
+  if (existing) slug = `${slug}-${Math.floor(Math.random() * 900 + 100)}`;
 
-  const res = execSql(
-    db,
-    `INSERT INTO portfolio_projects (
-      slug, title, subtitle, couple_or_client, category, location, event_date,
-      cover_image, excerpt, story_intro, editorial_body, is_featured, status,
-      seo_title, seo_description, social_caption, tags, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 10)`,
-    [
+  const { data: inserted, error } = await sb
+    .from('portfolio_projects')
+    .insert({
       slug,
-      sanitizePlain(d.title, 180),
-      sanitizePlain(d.subtitle, 260),
-      sanitizePlain(d.couple_or_client, 180),
-      sanitizePlain(d.category, 80),
-      sanitizePlain(d.location, 180),
-      sanitizePlain(d.event_date, 80),
-      sanitizePlain(d.cover_image, 400),
-      sanitizePlain(d.excerpt, 500),
-      sanitizePlain(d.story_intro, 4000),
-      JSON.stringify(d.editorial_body),
-      d.is_featured ? 1 : 0,
-      d.status,
-      sanitizePlain(d.seo_title, 180),
-      sanitizePlain(d.seo_description, 300),
-      sanitizePlain(d.social_caption, 1000),
-      JSON.stringify(d.tags),
-    ]
-  );
+      title: sanitizePlain(d.title, 180),
+      subtitle: sanitizePlain(d.subtitle, 260),
+      couple_or_client: sanitizePlain(d.couple_or_client, 180),
+      category: sanitizePlain(d.category, 80),
+      location: sanitizePlain(d.location, 180),
+      event_date: sanitizePlain(d.event_date, 80),
+      cover_image: sanitizePlain(d.cover_image, 400),
+      excerpt: sanitizePlain(d.excerpt, 500),
+      story_intro: sanitizePlain(d.story_intro, 4000),
+      editorial_body: d.editorial_body,
+      is_featured: d.is_featured,
+      status: d.status,
+      seo_title: sanitizePlain(d.seo_title, 180),
+      seo_description: sanitizePlain(d.seo_description, 300),
+      social_caption: sanitizePlain(d.social_caption, 1000),
+      tags: d.tags,
+      sort_order: 10,
+    })
+    .select('id, slug')
+    .single();
 
-  execSql(
-    db,
-    `INSERT INTO project_media (project_id, image_url, alt_text, caption, aspect_ratio, layout_variant, sort_order)
-     VALUES (?, ?, ?, ?, 'wide', 'full', 1)`,
-    [res.lastInsertRowId, sanitizePlain(d.cover_image, 400), sanitizePlain(d.title, 180), sanitizePlain(d.excerpt, 300)]
-  );
+  if (error || !inserted) return NextResponse.json({ error: error?.message || 'Insert failed' }, { status: 500 });
+
+  await sb.from('project_media').insert({
+    project_id: inserted.id,
+    image_url: sanitizePlain(d.cover_image, 400),
+    alt_text: sanitizePlain(d.title, 180),
+    caption: sanitizePlain(d.excerpt, 300),
+    aspect_ratio: 'wide',
+    layout_variant: 'full',
+    sort_order: 1,
+  });
 
   invalidatePublicCache();
   await logActivity({
@@ -114,80 +118,52 @@ export async function POST(req: NextRequest) {
     actorLabel: session.name,
     action: 'project.created',
     entityType: 'portfolio_project',
-    entityId: res.lastInsertRowId,
+    entityId: inserted.id,
     metadata: { title: d.title, status: d.status },
   });
 
-  return NextResponse.json({ id: res.lastInsertRowId, slug }, { status: 201 });
+  return NextResponse.json({ id: Number(inserted.id), slug: inserted.slug }, { status: 201 });
 }
 
 export async function PATCH(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await req.json().catch(() => null);
   if (!body?.id) return NextResponse.json({ error: 'Missing id' }, { status: 400 });
 
   const id = Number(body.id);
-  const db = await getDb();
-  const fields: string[] = [];
-  const vals: (string | number | null)[] = [];
-  const mapKeys: Record<string, string> = {
-    title: 'title',
-    subtitle: 'subtitle',
-    couple_or_client: 'couple_or_client',
-    category: 'category',
-    location: 'location',
-    event_date: 'event_date',
-    cover_image: 'cover_image',
-    excerpt: 'excerpt',
-    story_intro: 'story_intro',
-    seo_title: 'seo_title',
-    seo_description: 'seo_description',
-    social_caption: 'social_caption',
-    status: 'status',
-  };
-  for (const [k, col] of Object.entries(mapKeys)) {
-    if (body[k] !== undefined) {
-      fields.push(`${col} = ?`);
-      vals.push(sanitizePlain(String(body[k]), 4000));
-    }
+  const sb = getSupabaseAdminClient();
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  const mapKeys = [
+    'title', 'subtitle', 'couple_or_client', 'category', 'location', 'event_date',
+    'cover_image', 'excerpt', 'story_intro', 'seo_title', 'seo_description', 'social_caption', 'status',
+  ];
+  for (const k of mapKeys) {
+    if (body[k] !== undefined) patch[k] = sanitizePlain(String(body[k]), 4000);
   }
-  if (body.is_featured !== undefined) { fields.push('is_featured = ?'); vals.push(body.is_featured ? 1 : 0); }
-  if (body.sort_order !== undefined) { fields.push('sort_order = ?'); vals.push(Number(body.sort_order) || 0); }
-  if (Array.isArray(body.tags)) { fields.push('tags = ?'); vals.push(JSON.stringify(body.tags)); }
-  if (Array.isArray(body.editorial_body)) {
-    fields.push('editorial_body = ?');
-    vals.push(JSON.stringify(body.editorial_body));
-  }
+  if (body.is_featured !== undefined) patch.is_featured = Boolean(body.is_featured);
+  if (body.sort_order !== undefined) patch.sort_order = Number(body.sort_order) || 0;
+  if (Array.isArray(body.tags)) patch.tags = body.tags;
+  if (Array.isArray(body.editorial_body)) patch.editorial_body = body.editorial_body;
 
-  if (fields.length > 0) {
-    fields.push(`updated_at = datetime('now')`);
-    vals.push(id);
-    execSql(db, `UPDATE portfolio_projects SET ${fields.join(', ')} WHERE id = ?`, vals);
-  }
+  const { error } = await sb.from('portfolio_projects').update(patch).eq('id', id);
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
-  // Sync full story gallery media array when provided
   if (Array.isArray(body.media)) {
-    execSql(db, `DELETE FROM project_media WHERE project_id = ?`, [id]);
-    body.media.forEach((m: Record<string, unknown>, idx: number) => {
-      const imageUrl = sanitizePlain(String(m.image_url || ''), 400);
-      if (!imageUrl) return;
-      execSql(
-        db,
-        `INSERT INTO project_media (project_id, image_url, alt_text, caption, aspect_ratio, layout_variant, ai_tags, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          imageUrl,
-          sanitizePlain(String(m.alt_text || ''), 300),
-          sanitizePlain(String(m.caption || ''), 500),
-          sanitizePlain(String(m.aspect_ratio || 'landscape'), 30),
-          sanitizePlain(String(m.layout_variant || 'full'), 30),
-          JSON.stringify(Array.isArray(m.ai_tags) ? m.ai_tags : []),
-          idx + 1,
-        ]
-      );
-    });
+    await sb.from('project_media').delete().eq('project_id', id);
+    const rows = body.media
+      .filter((m: Record<string, unknown>) => String(m.image_url || '').trim())
+      .map((m: Record<string, unknown>, idx: number) => ({
+        project_id: id,
+        image_url: sanitizePlain(String(m.image_url), 400),
+        alt_text: sanitizePlain(String(m.alt_text || ''), 300),
+        caption: sanitizePlain(String(m.caption || ''), 500),
+        aspect_ratio: sanitizePlain(String(m.aspect_ratio || 'landscape'), 30),
+        layout_variant: sanitizePlain(String(m.layout_variant || 'full'), 30),
+        ai_tags: Array.isArray(m.ai_tags) ? m.ai_tags : [],
+        sort_order: idx + 1,
+      }));
+    if (rows.length > 0) await sb.from('project_media').insert(rows);
   }
 
   invalidatePublicCache();
@@ -203,11 +179,11 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   const id = Number(req.nextUrl.searchParams.get('id'));
-  const db = await getDb();
-  execSql(db, `DELETE FROM portfolio_projects WHERE id = ?`, [id]);
+  const sb = getSupabaseAdminClient();
+  await sb.from('portfolio_projects').delete().eq('id', id);
   invalidatePublicCache();
   return NextResponse.json({ ok: true });
 }

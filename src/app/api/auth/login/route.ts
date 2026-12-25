@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, queryOne, execSql } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { checkRateLimit, getClientIp, verifyPassword } from '@/lib/security';
 import {
   SESSION_COOKIE_NAME,
@@ -39,26 +39,24 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Please enter a valid email and password.' }, { status: 400 });
   }
 
-  const db = await getDb();
-  const user = queryOne<{
-    id: number;
-    email: string;
-    name: string;
-    role: UserRole;
-    password_hash: string;
-    is_active: number;
-  }>(db, `SELECT id, email, name, role, password_hash, is_active FROM users WHERE LOWER(email) = LOWER(?)`, [
-    parsed.data.email.trim(),
-  ]);
+  const sb = getSupabaseAdminClient();
+  const { data: user, error } = await sb
+    .from('users')
+    .select('id, email, name, role, password_hash, is_active')
+    .ilike('email', parsed.data.email.trim())
+    .maybeSingle();
 
-  if (!user || !user.is_active || !verifyPassword(parsed.data.password, user.password_hash)) {
+  if (error || !user || !user.is_active || !verifyPassword(parsed.data.password, user.password_hash)) {
     return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
   }
 
-  execSql(db, `UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [user.id]);
+  await sb
+    .from('users')
+    .update({ last_login_at: new Date().toISOString() })
+    .eq('id', user.id);
 
   await logActivity({
-    actorUserId: user.id,
+    actorUserId: Number(user.id),
     actorLabel: user.name,
     action: 'auth.login',
     entityType: 'user',
@@ -67,16 +65,16 @@ export async function POST(req: NextRequest) {
   });
 
   const cookieValue = createSessionCookieValue({
-    id: user.id,
+    id: Number(user.id),
     email: user.email,
     name: user.name,
-    role: user.role,
+    role: user.role as UserRole,
   });
 
   const res = NextResponse.json(
     {
       ok: true,
-      user: { id: user.id, email: user.email, name: user.name, role: user.role },
+      user: { id: Number(user.id), email: user.email, name: user.name, role: user.role },
     },
     { status: 200 }
   );

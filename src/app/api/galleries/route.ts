@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, execSql, queryOne } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { getAllGalleriesAdmin } from '@/lib/queries';
 import { requireRole } from '@/lib/auth';
 import { hashPassword, sanitizePlain, slugify } from '@/lib/security';
 import { logActivity } from '@/lib/audit';
+
+export const dynamic = 'force-dynamic';
 
 const createGallerySchema = z.object({
   title: z.string().min(2).max(160),
@@ -23,15 +25,15 @@ const createGallerySchema = z.object({
   cover_fallback_url: z.string().max(300).optional().default('/images/hero-1.jpg'),
 });
 
-export async function GET() {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+export async function GET(req: NextRequest) {
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const galleries = await getAllGalleriesAdmin();
   return NextResponse.json({ galleries });
 }
 
 export async function POST(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const body = await req.json().catch(() => null);
@@ -41,51 +43,47 @@ export async function POST(req: NextRequest) {
   }
 
   const d = parsed.data;
-  const db = await getDb();
-  let slug = slugify(d.slug || d.title);
-  if (!slug) slug = `gallery-${Date.now()}`;
-  const exists = queryOne<{ id: number }>(db, `SELECT id FROM client_galleries WHERE slug = ?`, [slug]);
+  const sb = getSupabaseAdminClient();
+  let slug = slugify(d.slug || d.title) || `gallery-${Date.now()}`;
+  const { data: exists } = await sb.from('client_galleries').select('id').eq('slug', slug).maybeSingle();
   if (exists) slug = `${slug}-${Math.floor(Math.random() * 900 + 100)}`;
 
   const pwHash = d.password.trim() ? hashPassword(d.password.trim()) : null;
-  const inserted = execSql(
-    db,
-    `INSERT INTO client_galleries (
-      slug, title, couple_or_client, event_name, event_date, location, cover_fallback_url,
-      password_hash, allow_downloads, allow_album_downloads, watermark_enabled,
-      watermark_text, expires_at, selection_limit, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
-    [
-      slug,
-      sanitizePlain(d.title, 160),
-      sanitizePlain(d.couple_or_client, 160),
-      sanitizePlain(d.event_name, 160) || null,
-      sanitizePlain(d.event_date, 40) || null,
-      sanitizePlain(d.location, 180) || null,
-      sanitizePlain(d.cover_fallback_url, 300) || '/images/hero-1.jpg',
-      pwHash,
-      d.allow_downloads ? 1 : 0,
-      d.allow_album_downloads ? 1 : 0,
-      d.watermark_enabled ? 1 : 0,
-      sanitizePlain(d.watermark_text, 80) || 'KATHAQ',
-      sanitizePlain(d.expires_at, 40) || null,
-      d.selection_limit ?? null,
-    ]
-  );
+  const { data: inserted, error } = await sb.from('client_galleries').insert({
+    slug,
+    title: sanitizePlain(d.title, 160),
+    couple_or_client: sanitizePlain(d.couple_or_client, 160),
+    event_name: sanitizePlain(d.event_name, 160) || null,
+    event_date: sanitizePlain(d.event_date, 40) || null,
+    location: sanitizePlain(d.location, 180) || null,
+    cover_fallback_url: sanitizePlain(d.cover_fallback_url, 300) || '/images/hero-1.jpg',
+    password_hash: pwHash,
+    allow_downloads: d.allow_downloads,
+    allow_album_downloads: d.allow_album_downloads,
+    watermark_enabled: d.watermark_enabled,
+    watermark_text: sanitizePlain(d.watermark_text, 80) || 'KATHAQ',
+    expires_at: sanitizePlain(d.expires_at, 40) || null,
+    selection_limit: d.selection_limit ?? null,
+    status: 'active',
+  }).select('id, slug').single();
 
-  // Create default album
-  execSql(db, `INSERT INTO albums (gallery_id, name, description, sort_order) VALUES (?, 'Highlights', 'Curated highlights from your day.', 1)`, [
-    inserted.lastInsertRowId,
-  ]);
+  if (error || !inserted) return NextResponse.json({ error: error?.message || 'Failed' }, { status: 500 });
+
+  await sb.from('albums').insert({
+    gallery_id: inserted.id,
+    name: 'Highlights',
+    description: 'Curated highlights from your day.',
+    sort_order: 1,
+  });
 
   await logActivity({
     actorUserId: session.uid,
     actorLabel: session.name,
     action: 'gallery.created',
     entityType: 'client_gallery',
-    entityId: inserted.lastInsertRowId,
+    entityId: inserted.id,
     metadata: { title: d.title, slug, protected: Boolean(pwHash) },
   });
 
-  return NextResponse.json({ id: inserted.lastInsertRowId, slug }, { status: 201 });
+  return NextResponse.json({ id: inserted.id, slug: inserted.slug }, { status: 201 });
 }

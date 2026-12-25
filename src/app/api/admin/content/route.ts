@@ -1,198 +1,164 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, queryAll, execSql, safeJsonParse } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { requireRole } from '@/lib/auth';
 import { sanitizePlain, slugify } from '@/lib/security';
 import { invalidatePublicCache } from '@/lib/queries';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest) {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const type = req.nextUrl.searchParams.get('type') || 'films';
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
 
   if (type === 'testimonials') {
-    const rows = queryAll<Record<string, unknown>>(db, `SELECT * FROM testimonials ORDER BY sort_order ASC, id DESC`).map(
-      (r) => ({ ...r, is_demo: Boolean(r.is_demo) })
-    );
-    return NextResponse.json({ items: rows });
+    const { data } = await sb.from('testimonials').select('*').order('sort_order', { ascending: true }).order('id', { ascending: false });
+    return NextResponse.json({ items: (data ?? []).map((r) => ({ ...r, is_demo: Boolean(r.is_demo) })) });
   }
   if (type === 'services') {
-    const rows = queryAll<Record<string, unknown>>(db, `SELECT * FROM services ORDER BY sort_order ASC, id ASC`).map(
-      (r) => ({
+    const { data } = await sb.from('services').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true });
+    return NextResponse.json({
+      items: (data ?? []).map((r) => ({
         ...r,
-        inclusions: safeJsonParse(r.inclusions, []),
-        faqs: safeJsonParse(r.faqs, []),
-      })
-    );
-    return NextResponse.json({ items: rows });
+        starting_price: r.starting_price != null ? Number(r.starting_price) : null,
+        inclusions: Array.isArray(r.inclusions) ? r.inclusions : [],
+        faqs: Array.isArray(r.faqs) ? r.faqs : [],
+      })),
+    });
   }
-  const rows = queryAll<Record<string, unknown>>(db, `SELECT * FROM films ORDER BY sort_order ASC, id DESC`).map((r) => ({
-    ...r,
-    is_featured: Boolean(r.is_featured),
-  }));
-  return NextResponse.json({ items: rows });
+  const { data } = await sb.from('films').select('*').order('sort_order', { ascending: true }).order('id', { ascending: false });
+  return NextResponse.json({ items: (data ?? []).map((r) => ({ ...r, is_featured: Boolean(r.is_featured) })) });
 }
 
 export async function POST(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await req.json().catch(() => null);
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
 
   if (body?.type === 'film') {
     const slug = `${slugify(body.title || 'film')}-${Date.now().toString().slice(-4)}`;
-    const res = execSql(
-      db,
-      `INSERT INTO films (slug, title, subtitle, category, location, event_date, duration, provider, video_url, thumbnail_url, description, is_featured, status, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        slug,
-        sanitizePlain(body.title || 'Untitled Film', 160),
-        sanitizePlain(body.subtitle || '', 220),
-        sanitizePlain(body.category || 'Wedding Film', 80),
-        sanitizePlain(body.location || '', 160),
-        sanitizePlain(body.event_date || '', 60),
-        sanitizePlain(body.duration || '03:00', 20),
-        body.provider === 'vimeo' ? 'vimeo' : 'youtube',
-        sanitizePlain(body.video_url || '', 400),
-        sanitizePlain(body.thumbnail_url || '/images/film-still.jpg', 400),
-        sanitizePlain(body.description || '', 2000),
-        body.is_featured ? 1 : 0,
-        body.status === 'draft' ? 'draft' : 'published',
-        Number(body.sort_order) || 10,
-      ]
-    );
+    const { data, error } = await sb.from('films').insert({
+      slug,
+      title: sanitizePlain(body.title || 'Untitled Film', 160),
+      subtitle: sanitizePlain(body.subtitle || '', 220),
+      category: sanitizePlain(body.category || 'Wedding Film', 80),
+      location: sanitizePlain(body.location || '', 160),
+      event_date: sanitizePlain(body.event_date || '', 60),
+      duration: sanitizePlain(body.duration || '03:00', 20),
+      provider: body.provider === 'vimeo' ? 'vimeo' : 'youtube',
+      video_url: sanitizePlain(body.video_url || '', 400),
+      thumbnail_url: sanitizePlain(body.thumbnail_url || '/images/film-still.jpg', 400),
+      description: sanitizePlain(body.description || '', 2000),
+      is_featured: Boolean(body.is_featured),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      sort_order: Number(body.sort_order) || 10,
+    }).select('id, slug').single();
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
-    return NextResponse.json({ id: res.lastInsertRowId, slug }, { status: 201 });
+    return NextResponse.json({ id: data.id, slug: data.slug }, { status: 201 });
   }
 
   if (body?.type === 'service') {
     const slug = `${slugify(body.title || 'service')}-${Date.now().toString().slice(-3)}`;
-    const res = execSql(
-      db,
-      `INSERT INTO services (slug, title, tagline, description, cover_image, starting_price, inclusions, faqs, sort_order, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        slug,
-        sanitizePlain(body.title || 'New Service', 160),
-        sanitizePlain(body.tagline || '', 240),
-        sanitizePlain(body.description || '', 3000),
-        sanitizePlain(body.cover_image || '/images/hero-1.jpg', 400),
-        body.starting_price != null && body.starting_price !== '' ? Number(body.starting_price) : null,
-        JSON.stringify(Array.isArray(body.inclusions) ? body.inclusions : []),
-        JSON.stringify(Array.isArray(body.faqs) ? body.faqs : []),
-        Number(body.sort_order) || 10,
-        body.status === 'draft' ? 'draft' : 'published',
-      ]
-    );
+    const { data, error } = await sb.from('services').insert({
+      slug,
+      title: sanitizePlain(body.title || 'New Service', 160),
+      tagline: sanitizePlain(body.tagline || '', 240),
+      description: sanitizePlain(body.description || '', 3000),
+      cover_image: sanitizePlain(body.cover_image || '/images/hero-1.jpg', 400),
+      starting_price: body.starting_price != null && body.starting_price !== '' ? Number(body.starting_price) : null,
+      inclusions: Array.isArray(body.inclusions) ? body.inclusions : [],
+      faqs: Array.isArray(body.faqs) ? body.faqs : [],
+      sort_order: Number(body.sort_order) || 10,
+      status: body.status === 'draft' ? 'draft' : 'published',
+    }).select('id, slug').single();
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
-    return NextResponse.json({ id: res.lastInsertRowId, slug }, { status: 201 });
+    return NextResponse.json({ id: data.id, slug: data.slug }, { status: 201 });
   }
 
   if (body?.type === 'testimonial') {
-    const res = execSql(
-      db,
-      `INSERT INTO testimonials (client_name, event_label, location, quote, photo_url, is_demo, status, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        sanitizePlain(body.client_name || 'Client', 120),
-        sanitizePlain(body.event_label || '', 120),
-        sanitizePlain(body.location || '', 120),
-        sanitizePlain(body.quote || '', 1500),
-        sanitizePlain(body.photo_url || '/images/story-arch.jpg', 400),
-        body.is_demo ? 1 : 0,
-        body.status === 'draft' ? 'draft' : 'published',
-        Number(body.sort_order) || 10,
-      ]
-    );
+    const { data, error } = await sb.from('testimonials').insert({
+      client_name: sanitizePlain(body.client_name || 'Client', 120),
+      event_label: sanitizePlain(body.event_label || '', 120),
+      location: sanitizePlain(body.location || '', 120),
+      quote: sanitizePlain(body.quote || '', 1500),
+      photo_url: sanitizePlain(body.photo_url || '/images/story-arch.jpg', 400),
+      is_demo: Boolean(body.is_demo),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      sort_order: Number(body.sort_order) || 10,
+    }).select('id').single();
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
-    return NextResponse.json({ id: res.lastInsertRowId }, { status: 201 });
+    return NextResponse.json({ id: data.id }, { status: 201 });
   }
 
   return NextResponse.json({ error: 'Unknown content type' }, { status: 400 });
 }
 
 export async function PATCH(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await req.json().catch(() => null);
   if (!body?.id || !body?.type) return NextResponse.json({ error: 'Missing type or id' }, { status: 400 });
 
   const id = Number(body.id);
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
 
   if (body.type === 'film') {
-    execSql(
-      db,
-      `UPDATE films SET
-        title = ?, subtitle = ?, category = ?, location = ?, event_date = ?, duration = ?,
-        provider = ?, video_url = ?, thumbnail_url = ?, description = ?,
-        is_featured = ?, status = ?, sort_order = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-      [
-        sanitizePlain(body.title || '', 160),
-        sanitizePlain(body.subtitle || '', 220),
-        sanitizePlain(body.category || 'Wedding Film', 80),
-        sanitizePlain(body.location || '', 160),
-        sanitizePlain(body.event_date || '', 60),
-        sanitizePlain(body.duration || '', 20),
-        body.provider === 'vimeo' ? 'vimeo' : 'youtube',
-        sanitizePlain(body.video_url || '', 400),
-        sanitizePlain(body.thumbnail_url || '/images/film-still.jpg', 400),
-        sanitizePlain(body.description || '', 2000),
-        body.is_featured ? 1 : 0,
-        body.status === 'draft' ? 'draft' : 'published',
-        Number(body.sort_order) || 0,
-        id,
-      ]
-    );
+    const { error } = await sb.from('films').update({
+      title: sanitizePlain(body.title || '', 160),
+      subtitle: sanitizePlain(body.subtitle || '', 220),
+      category: sanitizePlain(body.category || 'Wedding Film', 80),
+      location: sanitizePlain(body.location || '', 160),
+      event_date: sanitizePlain(body.event_date || '', 60),
+      duration: sanitizePlain(body.duration || '', 20),
+      provider: body.provider === 'vimeo' ? 'vimeo' : 'youtube',
+      video_url: sanitizePlain(body.video_url || '', 400),
+      thumbnail_url: sanitizePlain(body.thumbnail_url || '/images/film-still.jpg', 400),
+      description: sanitizePlain(body.description || '', 2000),
+      is_featured: Boolean(body.is_featured),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      sort_order: Number(body.sort_order) || 0,
+      updated_at: new Date().toISOString(),
+    }).eq('id', id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
     return NextResponse.json({ ok: true });
   }
 
   if (body.type === 'service') {
-    execSql(
-      db,
-      `UPDATE services SET
-        title = ?, tagline = ?, description = ?, cover_image = ?, starting_price = ?,
-        inclusions = ?, faqs = ?, sort_order = ?, status = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-      [
-        sanitizePlain(body.title || '', 160),
-        sanitizePlain(body.tagline || '', 240),
-        sanitizePlain(body.description || '', 3000),
-        sanitizePlain(body.cover_image || '/images/hero-1.jpg', 400),
-        body.starting_price != null && body.starting_price !== '' ? Number(body.starting_price) : null,
-        JSON.stringify(Array.isArray(body.inclusions) ? body.inclusions : []),
-        JSON.stringify(Array.isArray(body.faqs) ? body.faqs : []),
-        Number(body.sort_order) || 0,
-        body.status === 'draft' ? 'draft' : 'published',
-        id,
-      ]
-    );
+    const { error } = await sb.from('services').update({
+      title: sanitizePlain(body.title || '', 160),
+      tagline: sanitizePlain(body.tagline || '', 240),
+      description: sanitizePlain(body.description || '', 3000),
+      cover_image: sanitizePlain(body.cover_image || '/images/hero-1.jpg', 400),
+      starting_price: body.starting_price != null && body.starting_price !== '' ? Number(body.starting_price) : null,
+      inclusions: Array.isArray(body.inclusions) ? body.inclusions : [],
+      faqs: Array.isArray(body.faqs) ? body.faqs : [],
+      sort_order: Number(body.sort_order) || 0,
+      status: body.status === 'draft' ? 'draft' : 'published',
+      updated_at: new Date().toISOString(),
+    }).eq('id', id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
     return NextResponse.json({ ok: true });
   }
 
   if (body.type === 'testimonial') {
-    execSql(
-      db,
-      `UPDATE testimonials SET
-        client_name = ?, event_label = ?, location = ?, quote = ?, photo_url = ?,
-        is_demo = ?, status = ?, sort_order = ?
-       WHERE id = ?`,
-      [
-        sanitizePlain(body.client_name || '', 120),
-        sanitizePlain(body.event_label || '', 120),
-        sanitizePlain(body.location || '', 120),
-        sanitizePlain(body.quote || '', 1500),
-        sanitizePlain(body.photo_url || '', 400),
-        body.is_demo ? 1 : 0,
-        body.status === 'draft' ? 'draft' : 'published',
-        Number(body.sort_order) || 0,
-        id,
-      ]
-    );
+    const { error } = await sb.from('testimonials').update({
+      client_name: sanitizePlain(body.client_name || '', 120),
+      event_label: sanitizePlain(body.event_label || '', 120),
+      location: sanitizePlain(body.location || '', 120),
+      quote: sanitizePlain(body.quote || '', 1500),
+      photo_url: sanitizePlain(body.photo_url || '', 400),
+      is_demo: Boolean(body.is_demo),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      sort_order: Number(body.sort_order) || 0,
+    }).eq('id', id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     invalidatePublicCache();
     return NextResponse.json({ ok: true });
   }
@@ -201,14 +167,14 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   const type = req.nextUrl.searchParams.get('type');
   const id = Number(req.nextUrl.searchParams.get('id'));
-  const db = await getDb();
-  if (type === 'film') execSql(db, `DELETE FROM films WHERE id = ?`, [id]);
-  if (type === 'service') execSql(db, `DELETE FROM services WHERE id = ?`, [id]);
-  if (type === 'testimonial') execSql(db, `DELETE FROM testimonials WHERE id = ?`, [id]);
+  const sb = getSupabaseAdminClient();
+  if (type === 'film') await sb.from('films').delete().eq('id', id);
+  if (type === 'service') await sb.from('services').delete().eq('id', id);
+  if (type === 'testimonial') await sb.from('testimonials').delete().eq('id', id);
   invalidatePublicCache();
   return NextResponse.json({ ok: true });
 }

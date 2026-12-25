@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, queryAll, execSql } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { requireRole } from '@/lib/auth';
 import { sanitizePlain } from '@/lib/security';
 import { logActivity } from '@/lib/audit';
+
+export const dynamic = 'force-dynamic';
 
 const bookingSchema = z.object({
   title: z.string().min(2).max(180),
@@ -16,16 +18,16 @@ const bookingSchema = z.object({
   notes: z.string().max(2000).optional().default(''),
 });
 
-export async function GET() {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+export async function GET(req: NextRequest) {
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  const db = await getDb();
-  const bookings = queryAll(db, `SELECT * FROM bookings ORDER BY event_date ASC, id DESC`);
-  return NextResponse.json({ bookings });
+  const sb = getSupabaseAdminClient();
+  const { data } = await sb.from('bookings').select('*').order('event_date', { ascending: true }).order('id', { ascending: false });
+  return NextResponse.json({ bookings: data ?? [] });
 }
 
 export async function POST(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const body = await req.json().catch(() => null);
@@ -33,64 +35,54 @@ export async function POST(req: NextRequest) {
   if (!parsed.success) return NextResponse.json({ error: 'Invalid booking data' }, { status: 400 });
 
   const d = parsed.data;
-  const db = await getDb();
-  const res = execSql(
-    db,
-    `INSERT INTO bookings (title, category, event_type, event_date, end_date, location, status, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      sanitizePlain(d.title, 180),
-      d.category,
-      sanitizePlain(d.event_type, 120) || null,
-      sanitizePlain(d.event_date, 40),
-      d.end_date ? sanitizePlain(d.end_date, 40) : null,
-      sanitizePlain(d.location, 180) || null,
-      d.status,
-      sanitizePlain(d.notes, 2000),
-    ]
-  );
+  const sb = getSupabaseAdminClient();
+  const { data, error } = await sb.from('bookings').insert({
+    title: sanitizePlain(d.title, 180),
+    category: d.category,
+    event_type: sanitizePlain(d.event_type, 120) || null,
+    event_date: sanitizePlain(d.event_date, 40),
+    end_date: d.end_date ? sanitizePlain(d.end_date, 40) : null,
+    location: sanitizePlain(d.location, 180) || null,
+    status: d.status,
+    notes: sanitizePlain(d.notes, 2000),
+  }).select('id').single();
+
+  if (error || !data) return NextResponse.json({ error: error?.message || 'Failed' }, { status: 500 });
 
   await logActivity({
     actorUserId: session.uid,
     actorLabel: session.name,
     action: 'booking.created',
     entityType: 'booking',
-    entityId: res.lastInsertRowId,
+    entityId: data.id,
     metadata: { title: d.title, date: d.event_date, category: d.category },
   });
 
-  return NextResponse.json({ id: res.lastInsertRowId }, { status: 201 });
+  return NextResponse.json({ id: data.id }, { status: 201 });
 }
 
 export async function PATCH(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
   const body = await req.json().catch(() => null);
   if (!body?.id) return NextResponse.json({ error: 'Missing id' }, { status: 400 });
 
-  const db = await getDb();
-  const fields: string[] = [];
-  const vals: (string | number | null)[] = [];
-  if (body.status) { fields.push('status = ?'); vals.push(sanitizePlain(String(body.status), 40)); }
-  if (body.event_date) { fields.push('event_date = ?'); vals.push(sanitizePlain(String(body.event_date), 40)); }
-  if (body.title) { fields.push('title = ?'); vals.push(sanitizePlain(String(body.title), 180)); }
-  if (body.notes !== undefined) { fields.push('notes = ?'); vals.push(sanitizePlain(String(body.notes), 2000)); }
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (body.status) patch.status = sanitizePlain(String(body.status), 40);
+  if (body.event_date) patch.event_date = sanitizePlain(String(body.event_date), 40);
+  if (body.title) patch.title = sanitizePlain(String(body.title), 180);
+  if (body.notes !== undefined) patch.notes = sanitizePlain(String(body.notes), 2000);
 
-  if (fields.length > 0) {
-    fields.push(`updated_at = datetime('now')`);
-    vals.push(Number(body.id));
-    execSql(db, `UPDATE bookings SET ${fields.join(', ')} WHERE id = ?`, vals);
-  }
+  const sb = getSupabaseAdminClient();
+  await sb.from('bookings').update(patch).eq('id', Number(body.id));
   return NextResponse.json({ ok: true });
 }
 
 export async function DELETE(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const id = Number(req.nextUrl.searchParams.get('id'));
-  if (!Number.isFinite(id)) return NextResponse.json({ error: 'Invalid ID' }, { status: 400 });
-  const db = await getDb();
-  execSql(db, `DELETE FROM bookings WHERE id = ?`, [id]);
+  const sb = getSupabaseAdminClient();
+  await sb.from('bookings').delete().eq('id', id);
   return NextResponse.json({ ok: true });
 }

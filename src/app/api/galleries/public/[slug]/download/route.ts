@@ -2,25 +2,24 @@ import fs from 'fs';
 import path from 'path';
 import JSZip from 'jszip';
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, getPrivateStorageDir, queryAll, queryOne } from '@/lib/db';
+import { getSupabaseAdminClient, PRIVATE_GALLERIES_BUCKET } from '@/lib/supabase/server';
 import { getSession, hasGalleryAccess } from '@/lib/auth';
 import { sanitizeFilename } from '@/lib/security';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest, { params }: { params: { slug: string } }) {
-  const db = await getDb();
-  const gallery = queryOne<{
-    id: number;
-    title: string;
-    password_hash: string | null;
-    allow_downloads: number;
-    allow_album_downloads: number;
-    expires_at: string | null;
-  }>(db, `SELECT id, title, password_hash, allow_downloads, allow_album_downloads, expires_at FROM client_galleries WHERE slug = ?`, [params.slug]);
+  const sb = getSupabaseAdminClient();
+  const { data: gallery } = await sb
+    .from('client_galleries')
+    .select('id, title, password_hash, allow_downloads, allow_album_downloads, expires_at')
+    .eq('slug', params.slug)
+    .maybeSingle();
 
   if (!gallery) return NextResponse.json({ error: 'Gallery not found' }, { status: 404 });
 
-  const staff = getSession();
-  if (!staff && gallery.password_hash && !hasGalleryAccess(gallery.id)) {
+  const staff = getSession(req);
+  if (!staff && gallery.password_hash && !hasGalleryAccess(Number(gallery.id))) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
   }
   if (!staff && !gallery.allow_downloads) {
@@ -33,45 +32,47 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
   const scope = req.nextUrl.searchParams.get('scope') || 'all';
   const albumId = req.nextUrl.searchParams.get('albumId');
 
-  let sql = `SELECT p.id, p.filename, p.storage_path FROM photographs p WHERE p.gallery_id = ?`;
-  const sqlParams: (string | number | null)[] = [gallery.id];
+  const { data: allPhotos } = await sb
+    .from('photographs')
+    .select('id, filename, storage_path, album_id')
+    .eq('gallery_id', gallery.id)
+    .order('sort_order', { ascending: true });
 
+  let photos = allPhotos ?? [];
   if (scope === 'selected') {
-    sql = `SELECT p.id, p.filename, p.storage_path FROM photographs p
-           INNER JOIN photograph_selections s ON s.photograph_id = p.id
-           WHERE p.gallery_id = ?`;
+    const { data: sels } = await sb.from('photograph_selections').select('photograph_id').eq('gallery_id', gallery.id);
+    const set = new Set((sels ?? []).map((s) => Number(s.photograph_id)));
+    photos = photos.filter((p) => set.has(Number(p.id)));
   } else if (scope === 'favourites') {
-    sql = `SELECT p.id, p.filename, p.storage_path FROM photographs p
-           INNER JOIN favourites f ON f.photograph_id = p.id
-           WHERE p.gallery_id = ?`;
+    const { data: favs } = await sb.from('favourites').select('photograph_id').eq('gallery_id', gallery.id);
+    const set = new Set((favs ?? []).map((f) => Number(f.photograph_id)));
+    photos = photos.filter((p) => set.has(Number(p.id)));
   } else if (scope === 'album' && albumId) {
     if (!staff && !gallery.allow_album_downloads) {
       return NextResponse.json({ error: 'Album ZIP downloads disabled' }, { status: 403 });
     }
-    sql += ` AND p.album_id = ?`;
-    sqlParams.push(Number(albumId));
+    photos = photos.filter((p) => Number(p.album_id) === Number(albumId));
   }
 
-  const photos = queryAll<{ id: number; filename: string; storage_path: string }>(db, sql, sqlParams);
   if (photos.length === 0) {
     return NextResponse.json({ error: 'No photographs available for this download selection.' }, { status: 400 });
   }
 
   const zip = new JSZip();
-  const baseDir = getPrivateStorageDir();
-  photos.forEach((p, idx) => {
-    const abs = path.resolve(baseDir, p.storage_path);
-    let data: Buffer | null = null;
-    if (abs.startsWith(path.resolve(baseDir)) && fs.existsSync(abs)) {
-      data = fs.readFileSync(abs);
+  for (let idx = 0; idx < photos.length; idx++) {
+    const p = photos[idx];
+    let buf: Buffer | null = null;
+    if (String(p.storage_path).startsWith('seed/')) {
+      const pubFile = path.join(process.cwd(), 'public', 'images', path.basename(String(p.storage_path)));
+      if (fs.existsSync(pubFile)) buf = fs.readFileSync(pubFile);
     } else {
-      const pubFallback = path.join(process.cwd(), 'public', 'images', path.basename(p.storage_path));
-      if (fs.existsSync(pubFallback)) data = fs.readFileSync(pubFallback);
+      const { data: blob } = await sb.storage.from(PRIVATE_GALLERIES_BUCKET).download(String(p.storage_path));
+      if (blob) buf = Buffer.from(await blob.arrayBuffer());
     }
-    if (data) {
-      zip.file(`${String(idx + 1).padStart(3, '0')}-${sanitizeFilename(p.filename)}`, data);
+    if (buf) {
+      zip.file(`${String(idx + 1).padStart(3, '0')}-${sanitizeFilename(String(p.filename))}`, buf);
     }
-  });
+  }
 
   const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
   const filename = sanitizeFilename(`${params.slug}-${scope}.zip`);

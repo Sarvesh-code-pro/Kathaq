@@ -1,33 +1,39 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, queryAll, safeJsonParse, execSql } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { requireRole } from '@/lib/auth';
 import { generateEditorialSuggestions, getActiveAiProvider, scorePhotoMatch } from '@/lib/ai';
 import { createSignedMediaUrl } from '@/lib/security';
 import { logActivity } from '@/lib/audit';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest) {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
   const mode = req.nextUrl.searchParams.get('mode') || 'overview';
   const query = req.nextUrl.searchParams.get('q') || '';
 
-  const photos = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT p.*, g.title AS gallery_title FROM photographs p
-     LEFT JOIN client_galleries g ON g.id = p.gallery_id
-     ORDER BY p.created_at DESC`
-  ).map((p) => ({
-    ...p,
-    ai_tags: safeJsonParse<string[]>(p.ai_tags, []),
-    preview_url: createSignedMediaUrl(Number(p.id), Number(p.gallery_id)),
-  }));
+  const { data: rawPhotos } = await sb
+    .from('photographs')
+    .select('*, client_galleries(title)')
+    .order('created_at', { ascending: false });
+
+  const photos = (rawPhotos ?? []).map((p) => {
+    const galleryObj = p.client_galleries as { title?: string } | null;
+    return {
+      ...p,
+      gallery_title: galleryObj?.title || '',
+      ai_tags: Array.isArray(p.ai_tags) ? (p.ai_tags as string[]) : [],
+      preview_url: createSignedMediaUrl(Number(p.id), Number(p.gallery_id)),
+    };
+  });
 
   if (mode === 'duplicates') {
     const groups = new Map<string, typeof photos>();
     for (const p of photos) {
-      const h = String((p as Record<string, unknown>).content_hash || '');
+      const h = String(p.content_hash || '');
       if (!h) continue;
       const arr = groups.get(h) ?? [];
       arr.push(p);
@@ -43,10 +49,10 @@ export async function GET(req: NextRequest) {
         ...p,
         score: scorePhotoMatch(
           {
-            filename: String((p as Record<string, unknown>).filename || ''),
-            caption: String((p as Record<string, unknown>).caption || ''),
+            filename: String(p.filename || ''),
+            caption: String(p.caption || ''),
             ai_tags: p.ai_tags,
-            ai_category: ((p as Record<string, unknown>).ai_category as string | null) ?? null,
+            ai_category: (p.ai_category as string | null) ?? null,
           },
           query
         ),
@@ -64,24 +70,18 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
   const body = await req.json().catch(() => null);
   if (!body) return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
 
   if (body.action === 'apply_photo_metadata' && body.photo_id) {
-    const db = await getDb();
-    execSql(
-      db,
-      `UPDATE photographs SET caption = ?, ai_tags = ?, ai_category = ? WHERE id = ?`,
-      [
-        String(body.caption || '').slice(0, 500),
-        JSON.stringify(Array.isArray(body.tags) ? body.tags.slice(0, 12) : []),
-        String(body.category || 'Editorial').slice(0, 60),
-        Number(body.photo_id),
-      ]
-    );
+    const sb = getSupabaseAdminClient();
+    await sb.from('photographs').update({
+      caption: String(body.caption || '').slice(0, 500),
+      ai_tags: Array.isArray(body.tags) ? body.tags.slice(0, 12) : [],
+      ai_category: String(body.category || 'Editorial').slice(0, 60),
+    }).eq('id', Number(body.photo_id));
     await logActivity({
       actorUserId: session.uid,
       actorLabel: session.name,

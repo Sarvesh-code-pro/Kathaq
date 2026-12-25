@@ -1,52 +1,51 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDb, queryAll, queryOne, execSql, safeJsonParse } from '@/lib/db';
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
 import { requireRole } from '@/lib/auth';
 import { createSignedMediaUrl, hashPassword, sanitizePlain } from '@/lib/security';
 import { logActivity } from '@/lib/audit';
 
-export async function GET(_req: NextRequest, { params }: { params: { id: string } }) {
-  const session = requireRole(['admin', 'editor', 'viewer']);
+export const dynamic = 'force-dynamic';
+
+export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
+  const session = requireRole(['admin', 'editor', 'viewer'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const id = Number(params.id);
-  const db = await getDb();
-  const gallery = queryOne<Record<string, unknown>>(db, `SELECT * FROM client_galleries WHERE id = ?`, [id]);
+  const sb = getSupabaseAdminClient();
+  const { data: gallery } = await sb.from('client_galleries').select('*').eq('id', id).maybeSingle();
   if (!gallery) return NextResponse.json({ error: 'Gallery not found' }, { status: 404 });
 
-  const albums = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT a.*, (SELECT COUNT(*) FROM photographs p WHERE p.album_id = a.id) AS photo_count
-     FROM albums a WHERE a.gallery_id = ? ORDER BY a.sort_order ASC, a.id ASC`,
-    [id]
-  );
+  const [{ data: albums }, { data: rawPhotos }, { data: favs }, { data: sels }] = await Promise.all([
+    sb.from('albums').select('*').eq('gallery_id', id).order('sort_order', { ascending: true }),
+    sb.from('photographs').select('*').eq('gallery_id', id).order('sort_order', { ascending: true }),
+    sb.from('favourites').select('photograph_id').eq('gallery_id', id),
+    sb.from('photograph_selections').select('photograph_id, comment, purpose').eq('gallery_id', id),
+  ]);
 
-  const photos = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT p.*,
-      CASE WHEN f.id IS NOT NULL THEN 1 ELSE 0 END AS is_favourite,
-      CASE WHEN s.id IS NOT NULL THEN 1 ELSE 0 END AS is_selected,
-      s.comment AS selection_comment,
-      s.purpose AS selection_purpose
-     FROM photographs p
-     LEFT JOIN favourites f ON f.photograph_id = p.id AND f.gallery_id = p.gallery_id
-     LEFT JOIN photograph_selections s ON s.photograph_id = p.id AND s.gallery_id = p.gallery_id
-     WHERE p.gallery_id = ?
-     ORDER BY p.sort_order ASC, p.id ASC`,
-    [id]
-  ).map((p) => {
+  const favSet = new Set((favs ?? []).map((f) => Number(f.photograph_id)));
+  const selMap = new Map((sels ?? []).map((s) => [Number(s.photograph_id), s]));
+  const albumCounts = new Map<number, number>();
+  for (const p of rawPhotos ?? []) {
+    if (p.album_id) albumCounts.set(Number(p.album_id), (albumCounts.get(Number(p.album_id)) ?? 0) + 1);
+  }
+
+  const photos = (rawPhotos ?? []).map((p) => {
     const pid = Number(p.id);
+    const sel = selMap.get(pid);
     return {
       ...p,
-      ai_tags: safeJsonParse<string[]>(p.ai_tags, []),
-      is_favourite: Boolean(p.is_favourite),
-      is_selected: Boolean(p.is_selected),
+      ai_tags: Array.isArray(p.ai_tags) ? p.ai_tags : [],
+      is_favourite: favSet.has(pid),
+      is_selected: Boolean(sel),
+      selection_comment: sel?.comment ?? '',
+      selection_purpose: sel?.purpose ?? 'album',
       preview_url: createSignedMediaUrl(pid, id, { ttlSeconds: 3600 }),
       download_url: createSignedMediaUrl(pid, id, { download: true, ttlSeconds: 3600 }),
     };
   });
 
-  const { password_hash, ...safeGallery } = gallery;
+  const { password_hash, ...safeGallery } = gallery as Record<string, unknown>;
   return NextResponse.json({
     gallery: {
       ...safeGallery,
@@ -56,7 +55,7 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
       watermark_enabled: Boolean(safeGallery.watermark_enabled),
       selection_submitted: Boolean(safeGallery.selection_submitted),
     },
-    albums,
+    albums: (albums ?? []).map((a) => ({ ...a, photo_count: albumCounts.get(Number(a.id)) ?? 0 })),
     photos,
   });
 }
@@ -81,7 +80,7 @@ const patchSchema = z.object({
 });
 
 export async function PATCH(req: NextRequest, { params }: { params: { id: string } }) {
-  const session = requireRole(['admin', 'editor']);
+  const session = requireRole(['admin', 'editor'], req);
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   const id = Number(params.id);
@@ -89,38 +88,35 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
   const parsed = patchSchema.safeParse(body);
   if (!parsed.success) return NextResponse.json({ error: 'Invalid update data' }, { status: 400 });
 
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
   const d = parsed.data;
 
   if (d.photo_order && d.photo_order.length > 0) {
-    d.photo_order.forEach((pid, idx) => {
-      execSql(db, `UPDATE photographs SET sort_order = ? WHERE id = ? AND gallery_id = ?`, [idx + 1, pid, id]);
-    });
+    await Promise.all(
+      d.photo_order.map((pid, idx) =>
+        sb.from('photographs').update({ sort_order: idx + 1 }).eq('id', pid).eq('gallery_id', id)
+      )
+    );
   }
 
-  const fields: string[] = [];
-  const values: (string | number | null)[] = [];
-  if (d.title !== undefined) { fields.push('title = ?'); values.push(sanitizePlain(d.title, 160)); }
-  if (d.couple_or_client !== undefined) { fields.push('couple_or_client = ?'); values.push(sanitizePlain(d.couple_or_client, 160)); }
-  if (d.event_name !== undefined) { fields.push('event_name = ?'); values.push(d.event_name ? sanitizePlain(d.event_name, 160) : null); }
-  if (d.event_date !== undefined) { fields.push('event_date = ?'); values.push(d.event_date ? sanitizePlain(d.event_date, 40) : null); }
-  if (d.location !== undefined) { fields.push('location = ?'); values.push(d.location ? sanitizePlain(d.location, 180) : null); }
-  if (d.remove_password) { fields.push('password_hash = NULL'); }
-  else if (d.new_password && d.new_password.trim()) { fields.push('password_hash = ?'); values.push(hashPassword(d.new_password.trim())); }
-  if (d.allow_downloads !== undefined) { fields.push('allow_downloads = ?'); values.push(d.allow_downloads ? 1 : 0); }
-  if (d.allow_album_downloads !== undefined) { fields.push('allow_album_downloads = ?'); values.push(d.allow_album_downloads ? 1 : 0); }
-  if (d.watermark_enabled !== undefined) { fields.push('watermark_enabled = ?'); values.push(d.watermark_enabled ? 1 : 0); }
-  if (d.watermark_text !== undefined) { fields.push('watermark_text = ?'); values.push(sanitizePlain(d.watermark_text, 80)); }
-  if (d.expires_at !== undefined) { fields.push('expires_at = ?'); values.push(d.expires_at ? sanitizePlain(d.expires_at, 40) : null); }
-  if (d.selection_limit !== undefined) { fields.push('selection_limit = ?'); values.push(d.selection_limit); }
-  if (d.cover_photo_id !== undefined) { fields.push('cover_photo_id = ?'); values.push(d.cover_photo_id); }
-  if (d.status !== undefined) { fields.push('status = ?'); values.push(d.status); }
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (d.title !== undefined) patch.title = sanitizePlain(d.title, 160);
+  if (d.couple_or_client !== undefined) patch.couple_or_client = sanitizePlain(d.couple_or_client, 160);
+  if (d.event_name !== undefined) patch.event_name = d.event_name ? sanitizePlain(d.event_name, 160) : null;
+  if (d.event_date !== undefined) patch.event_date = d.event_date ? sanitizePlain(d.event_date, 40) : null;
+  if (d.location !== undefined) patch.location = d.location ? sanitizePlain(d.location, 180) : null;
+  if (d.remove_password) patch.password_hash = null;
+  else if (d.new_password && d.new_password.trim()) patch.password_hash = hashPassword(d.new_password.trim());
+  if (d.allow_downloads !== undefined) patch.allow_downloads = d.allow_downloads;
+  if (d.allow_album_downloads !== undefined) patch.allow_album_downloads = d.allow_album_downloads;
+  if (d.watermark_enabled !== undefined) patch.watermark_enabled = d.watermark_enabled;
+  if (d.watermark_text !== undefined) patch.watermark_text = sanitizePlain(d.watermark_text, 80);
+  if (d.expires_at !== undefined) patch.expires_at = d.expires_at ? sanitizePlain(d.expires_at, 40) : null;
+  if (d.selection_limit !== undefined) patch.selection_limit = d.selection_limit;
+  if (d.cover_photo_id !== undefined) patch.cover_photo_id = d.cover_photo_id;
+  if (d.status !== undefined) patch.status = d.status;
 
-  if (fields.length > 0) {
-    fields.push(`updated_at = datetime('now')`);
-    values.push(id);
-    execSql(db, `UPDATE client_galleries SET ${fields.join(', ')} WHERE id = ?`, values);
-  }
+  await sb.from('client_galleries').update(patch).eq('id', id);
 
   await logActivity({
     actorUserId: session.uid,
@@ -134,10 +130,10 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
   return NextResponse.json({ ok: true });
 }
 
-export async function DELETE(_req: NextRequest, { params }: { params: { id: string } }) {
-  const session = requireRole(['admin']);
+export async function DELETE(req: NextRequest, { params }: { params: { id: string } }) {
+  const session = requireRole(['admin'], req);
   if (!session) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-  const db = await getDb();
-  execSql(db, `DELETE FROM client_galleries WHERE id = ?`, [Number(params.id)]);
+  const sb = getSupabaseAdminClient();
+  await sb.from('client_galleries').delete().eq('id', Number(params.id));
   return NextResponse.json({ ok: true });
 }

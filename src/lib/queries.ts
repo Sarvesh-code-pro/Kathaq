@@ -1,4 +1,4 @@
-import { getDb, queryAll, queryOne, safeJsonParse } from './db';
+import { getSupabaseAdminClient } from './supabase/server';
 import type {
   ClientGalleryRecord,
   FilmRecord,
@@ -16,11 +16,12 @@ import type {
   EditorialSection,
 } from './types';
 
-// Ultra-fast in-memory read cache (invalidated instantly on any CMS write)
-const CACHE_TTL_MS = 30_000;
+// Keep zero stale cache on serverless Vercel so every edit shows instantly everywhere
+const CACHE_TTL_MS = process.env.VERCEL ? 0 : 10_000;
 const memCache = new Map<string, { ts: number; data: unknown }>();
 
 function getCached<T>(key: string): T | null {
+  if (CACHE_TTL_MS <= 0) return null;
   const entry = memCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.ts > CACHE_TTL_MS) {
@@ -31,7 +32,7 @@ function getCached<T>(key: string): T | null {
 }
 
 function setCached<T>(key: string, data: T): T {
-  memCache.set(key, { ts: Date.now(), data });
+  if (CACHE_TTL_MS > 0) memCache.set(key, { ts: Date.now(), data });
   return data;
 }
 
@@ -39,63 +40,110 @@ export function invalidatePublicCache(): void {
   memCache.clear();
 }
 
+const DEFAULT_SETTINGS: WebsiteSettingsBundle = {
+  brand: {
+    name: 'Kathaq',
+    tagline: 'Photography & Films',
+    logo_text: 'KATHAQ',
+    logo_url: '',
+    colors: { ivory: '#F5F2EB', charcoal: '#202420', olive: '#747D64', stone: '#D8D2C8', surface: '#FFFFFF' },
+    hero_headline: 'Life, beautifully remembered.',
+    hero_supporting_text: 'Unscripted weddings, quiet portraits, and timeless cinema.',
+    final_cta_headline: "Let's create something worth remembering.",
+    final_cta_text: 'Tell us about your celebration.',
+  },
+  hero_slides: [],
+  about: {
+    lead_name: 'Clara Moreau',
+    lead_role: 'Founder',
+    portrait_image: '/images/studio-photographer.jpg',
+    bts_image: '/images/bts-studio.jpg',
+    philosophy_title: 'Quiet observation over staged perfection.',
+    philosophy_body: '',
+    biography: '',
+    approach_steps: [],
+    team: [],
+  },
+  contact: {
+    email: 'studio@kathaq.com',
+    phone: '+44 20 7946 0821',
+    whatsapp: '442079460821',
+    address: 'Florence · By Appointment',
+    hours: 'Tue – Sat',
+    instagram: '',
+    vimeo: '',
+    pinterest: '',
+  },
+  seo: {
+    site_title: 'Kathaq — Photography & Films',
+    title_template: '%s · Kathaq',
+    default_description: 'Editorial photography studio and private client galleries.',
+    og_image: '/images/hero-1.jpg',
+  },
+};
+
 export async function getWebsiteSettings(): Promise<WebsiteSettingsBundle> {
   const cached = getCached<WebsiteSettingsBundle>('settings');
   if (cached) return cached;
 
-  const db = await getDb();
-  const rows = queryAll<{ key: string; value: string }>(db, 'SELECT key, value FROM website_settings');
+  const sb = getSupabaseAdminClient();
+  const { data, error } = await sb.from('website_settings').select('key, value');
+  if (error) {
+    console.error('[getWebsiteSettings]', error.message);
+    return DEFAULT_SETTINGS;
+  }
   const map: Record<string, unknown> = {};
-  for (const r of rows) {
-    map[r.key] = safeJsonParse(r.value, {});
+  for (const r of data ?? []) {
+    map[r.key] = r.value;
   }
   return setCached('settings', {
-    brand: map.brand as StudioBrandSettings,
+    brand: (map.brand as StudioBrandSettings) ?? DEFAULT_SETTINGS.brand,
     hero_slides: (map.hero_slides as HeroSlide[]) ?? [],
-    about: map.about as StudioAboutSettings,
-    contact: map.contact as StudioContactSettings,
-    seo: map.seo as StudioSeoSettings,
+    about: (map.about as StudioAboutSettings) ?? DEFAULT_SETTINGS.about,
+    contact: (map.contact as StudioContactSettings) ?? DEFAULT_SETTINGS.contact,
+    seo: (map.seo as StudioSeoSettings) ?? DEFAULT_SETTINGS.seo,
   });
+}
+
+function hydrateService(r: Record<string, unknown>): ServiceRecord {
+  return {
+    ...(r as unknown as ServiceRecord),
+    starting_price: r.starting_price != null ? Number(r.starting_price) : null,
+    inclusions: Array.isArray(r.inclusions) ? (r.inclusions as string[]) : [],
+    faqs: Array.isArray(r.faqs) ? (r.faqs as ServiceFaq[]) : [],
+  };
 }
 
 export async function getPublishedServices(): Promise<ServiceRecord[]> {
   const cached = getCached<ServiceRecord[]>('services_pub');
   if (cached) return cached;
 
-  const db = await getDb();
-  const rows = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM services WHERE status = 'published' ORDER BY sort_order ASC, id ASC`
-  );
-  return setCached(
-    'services_pub',
-    rows.map((r) => ({
-      ...(r as unknown as ServiceRecord),
-      inclusions: safeJsonParse<string[]>(r.inclusions, []),
-      faqs: safeJsonParse<ServiceFaq[]>(r.faqs, []),
-    }))
-  );
+  const sb = getSupabaseAdminClient();
+  const { data } = await sb
+    .from('services')
+    .select('*')
+    .eq('status', 'published')
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: true });
+  return setCached('services_pub', (data ?? []).map((r) => hydrateService(r)));
 }
 
 export async function getAllServices(): Promise<ServiceRecord[]> {
-  const db = await getDb();
-  const rows = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM services ORDER BY sort_order ASC, id ASC`
-  );
-  return rows.map((r) => ({
-    ...(r as unknown as ServiceRecord),
-    inclusions: safeJsonParse<string[]>(r.inclusions, []),
-    faqs: safeJsonParse<ServiceFaq[]>(r.faqs, []),
-  }));
+  const sb = getSupabaseAdminClient();
+  const { data } = await sb
+    .from('services')
+    .select('*')
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: true });
+  return (data ?? []).map((r) => hydrateService(r));
 }
 
 function hydrateProject(r: Record<string, unknown>): PortfolioProjectRecord {
   return {
     ...(r as unknown as PortfolioProjectRecord),
     is_featured: Boolean(r.is_featured),
-    editorial_body: safeJsonParse<EditorialSection[]>(r.editorial_body, []),
-    tags: safeJsonParse<string[]>(r.tags, []),
+    editorial_body: Array.isArray(r.editorial_body) ? (r.editorial_body as EditorialSection[]) : [],
+    tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
   };
 }
 
@@ -107,26 +155,25 @@ export async function getPublishedProjects(options?: {
   const cached = getCached<PortfolioProjectRecord[]>(cacheKey);
   if (cached) return cached;
 
-  const db = await getDb();
-  let sql = `SELECT * FROM portfolio_projects WHERE status = 'published'`;
-  const params: (string | number | null)[] = [];
-  if (options?.featuredOnly) {
-    sql += ' AND is_featured = 1';
-  }
-  if (options?.category && options.category !== 'All') {
-    sql += ' AND LOWER(category) = LOWER(?)';
-    params.push(options.category);
-  }
-  sql += ' ORDER BY sort_order ASC, id DESC';
-  return setCached(cacheKey, queryAll<Record<string, unknown>>(db, sql, params).map(hydrateProject));
+  const sb = getSupabaseAdminClient();
+  let query = sb.from('portfolio_projects').select('*').eq('status', 'published');
+  if (options?.featuredOnly) query = query.eq('is_featured', true);
+  if (options?.category && options.category !== 'All') query = query.ilike('category', options.category);
+
+  const { data } = await query
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: false });
+  return setCached(cacheKey, (data ?? []).map((r) => hydrateProject(r)));
 }
 
 export async function getAllProjects(): Promise<PortfolioProjectRecord[]> {
-  const db = await getDb();
-  return queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM portfolio_projects ORDER BY sort_order ASC, id DESC`
-  ).map(hydrateProject);
+  const sb = getSupabaseAdminClient();
+  const { data } = await sb
+    .from('portfolio_projects')
+    .select('*')
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: false });
+  return (data ?? []).map((r) => hydrateProject(r));
 }
 
 export async function getProjectBySlug(
@@ -139,23 +186,23 @@ export async function getProjectBySlug(
     if (cached !== null) return cached;
   }
 
-  const db = await getDb();
-  const row = queryOne<Record<string, unknown>>(
-    db,
-    includeDraft
-      ? `SELECT * FROM portfolio_projects WHERE slug = ?`
-      : `SELECT * FROM portfolio_projects WHERE slug = ? AND status = 'published'`,
-    [slug]
-  );
+  const sb = getSupabaseAdminClient();
+  let query = sb.from('portfolio_projects').select('*').eq('slug', slug);
+  if (!includeDraft) query = query.eq('status', 'published');
+  const { data: row } = await query.maybeSingle();
   if (!row) return null;
+
   const project = hydrateProject(row);
-  const media = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT * FROM project_media WHERE project_id = ? ORDER BY sort_order ASC, id ASC`,
-    [project.id]
-  ).map((m) => ({
+  const { data: mediaRows } = await sb
+    .from('project_media')
+    .select('*')
+    .eq('project_id', project.id)
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: true });
+
+  const media: ProjectMediaRecord[] = (mediaRows ?? []).map((m) => ({
     ...(m as unknown as ProjectMediaRecord),
-    ai_tags: safeJsonParse<string[]>(m.ai_tags, []),
+    ai_tags: Array.isArray(m.ai_tags) ? (m.ai_tags as string[]) : [],
   }));
   const result = { ...project, media };
   if (!includeDraft) setCached(cacheKey, result);
@@ -167,26 +214,23 @@ export async function getPublishedFilms(featuredOnly = false): Promise<FilmRecor
   const cached = getCached<FilmRecord[]>(cacheKey);
   if (cached) return cached;
 
-  const db = await getDb();
-  const rows = queryAll<Record<string, unknown>>(
-    db,
-    featuredOnly
-      ? `SELECT * FROM films WHERE status = 'published' AND is_featured = 1 ORDER BY sort_order ASC, id DESC`
-      : `SELECT * FROM films WHERE status = 'published' ORDER BY sort_order ASC, id DESC`
-  );
+  const sb = getSupabaseAdminClient();
+  let query = sb.from('films').select('*').eq('status', 'published');
+  if (featuredOnly) query = query.eq('is_featured', true);
+  const { data } = await query
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: false });
   return setCached(
     cacheKey,
-    rows.map((r) => ({ ...(r as unknown as FilmRecord), is_featured: Boolean(r.is_featured) }))
+    (data ?? []).map((r) => ({ ...(r as unknown as FilmRecord), is_featured: Boolean(r.is_featured) }))
   );
 }
 
 export async function getFilmBySlug(slug: string, includeDraft = false): Promise<FilmRecord | null> {
-  const db = await getDb();
-  const row = queryOne<Record<string, unknown>>(
-    db,
-    includeDraft ? `SELECT * FROM films WHERE slug = ?` : `SELECT * FROM films WHERE slug = ? AND status = 'published'`,
-    [slug]
-  );
+  const sb = getSupabaseAdminClient();
+  let query = sb.from('films').select('*').eq('slug', slug);
+  if (!includeDraft) query = query.eq('status', 'published');
+  const { data: row } = await query.maybeSingle();
   if (!row) return null;
   return { ...(row as unknown as FilmRecord), is_featured: Boolean(row.is_featured) };
 }
@@ -195,33 +239,50 @@ export async function getPublishedTestimonials(): Promise<TestimonialRecord[]> {
   const cached = getCached<TestimonialRecord[]>('testimonials_pub');
   if (cached) return cached;
 
-  const db = await getDb();
+  const sb = getSupabaseAdminClient();
+  const { data } = await sb
+    .from('testimonials')
+    .select('*')
+    .eq('status', 'published')
+    .order('sort_order', { ascending: true })
+    .order('id', { ascending: true });
   return setCached(
     'testimonials_pub',
-    queryAll<Record<string, unknown>>(
-      db,
-      `SELECT * FROM testimonials WHERE status = 'published' ORDER BY sort_order ASC, id ASC`
-    ).map((r) => ({ ...(r as unknown as TestimonialRecord), is_demo: Boolean(r.is_demo) }))
+    (data ?? []).map((r) => ({ ...(r as unknown as TestimonialRecord), is_demo: Boolean(r.is_demo) }))
   );
 }
 
 export async function getAllGalleriesAdmin(): Promise<ClientGalleryRecord[]> {
-  const db = await getDb();
-  const rows = queryAll<Record<string, unknown>>(
-    db,
-    `SELECT g.*,
-      (SELECT COUNT(*) FROM photographs p WHERE p.gallery_id = g.id) AS photo_count,
-      (SELECT COUNT(*) FROM favourites f WHERE f.gallery_id = g.id) AS favourite_count,
-      (SELECT COUNT(*) FROM photograph_selections s WHERE s.gallery_id = g.id) AS selection_count
-     FROM client_galleries g
-     ORDER BY g.created_at DESC`
-  );
-  return rows.map((r) => ({
-    ...(r as unknown as ClientGalleryRecord),
-    has_password: Boolean(r.password_hash),
-    allow_downloads: Boolean(r.allow_downloads),
-    allow_album_downloads: Boolean(r.allow_album_downloads),
-    watermark_enabled: Boolean(r.watermark_enabled),
-    selection_submitted: Boolean(r.selection_submitted),
-  }));
+  const sb = getSupabaseAdminClient();
+  const [{ data: galleries }, { data: photos }, { data: favs }, { data: sels }] = await Promise.all([
+    sb.from('client_galleries').select('*').order('created_at', { ascending: false }),
+    sb.from('photographs').select('gallery_id'),
+    sb.from('favourites').select('gallery_id'),
+    sb.from('photograph_selections').select('gallery_id'),
+  ]);
+
+  const countBy = (rows: { gallery_id: number }[] | null) => {
+    const m = new Map<number, number>();
+    for (const r of rows ?? []) m.set(Number(r.gallery_id), (m.get(Number(r.gallery_id)) ?? 0) + 1);
+    return m;
+  };
+  const pMap = countBy(photos);
+  const fMap = countBy(favs);
+  const sMap = countBy(sels);
+
+  return (galleries ?? []).map((r) => {
+    const { password_hash, ...rest } = r as Record<string, unknown>;
+    const gid = Number(r.id);
+    return {
+      ...(rest as unknown as ClientGalleryRecord),
+      has_password: Boolean(password_hash),
+      allow_downloads: Boolean(r.allow_downloads),
+      allow_album_downloads: Boolean(r.allow_album_downloads),
+      watermark_enabled: Boolean(r.watermark_enabled),
+      selection_submitted: Boolean(r.selection_submitted),
+      photo_count: pMap.get(gid) ?? 0,
+      favourite_count: fMap.get(gid) ?? 0,
+      selection_count: sMap.get(gid) ?? 0,
+    };
+  });
 }
