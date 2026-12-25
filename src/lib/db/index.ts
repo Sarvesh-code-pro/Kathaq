@@ -50,8 +50,8 @@ export async function getDb(): Promise<Database> {
         const r = await fetch(`${siteUrl}/vendor/sql-wasm.wasm`);
         if (r.ok) wasmBuf = Buffer.from(await r.arrayBuffer());
       }
-      const wasmBinary = wasmBuf
-        ? wasmBuf.buffer.slice(wasmBuf.byteOffset, wasmBuf.byteOffset + wasmBuf.byteLength)
+      const wasmBinary: ArrayBuffer | undefined = wasmBuf
+        ? (wasmBuf.buffer.slice(wasmBuf.byteOffset, wasmBuf.byteOffset + wasmBuf.byteLength) as ArrayBuffer)
         : undefined;
       sqlPromise = initSqlJs(wasmBinary ? { wasmBinary } : undefined);
     }
