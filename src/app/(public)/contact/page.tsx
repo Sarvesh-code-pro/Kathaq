@@ -2,6 +2,7 @@ import React from 'react';
 import type { Metadata } from 'next';
 import { getWebsiteSettings } from '@/lib/queries';
 import { ContactFormClient } from '@/components/contact/ContactFormClient';
+import { Reveal } from '@/components/ui/Motion';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,7 +22,7 @@ export default async function ContactPage({
     <div className="bg-ivory pb-24 pt-28 md:pt-32">
       <div className="mx-auto max-w-6xl px-6">
         <div className="grid grid-cols-1 gap-12 lg:grid-cols-12">
-          <div className="lg:col-span-4">
+          <Reveal variant="left" className="lg:col-span-4">
             <h1 className="font-serif text-4xl font-light md:text-5xl">Contact</h1>
             <p className="mt-3 text-sm leading-relaxed text-muted">
               Tell us about your event and preferred date. We respond within 24 hours.
@@ -35,11 +36,11 @@ export default async function ContactPage({
               <p>{contact.phone}</p>
               <p>{contact.address}</p>
             </div>
-          </div>
+          </Reveal>
 
-          <div className="lg:col-span-8">
+          <Reveal variant="up" delay={120} className="lg:col-span-8">
             <ContactFormClient initialService={searchParams.service} />
-          </div>
+          </Reveal>
         </div>
       </div>
     </div>

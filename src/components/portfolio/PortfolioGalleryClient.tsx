@@ -49,7 +49,7 @@ export function PortfolioGalleryClient({ projects }: { projects: PortfolioProjec
 
   return (
     <div>
-      {/* Simple category filters */}
+      {/* Animated underline category filters */}
       <div
         className="mb-10 flex flex-wrap items-center gap-6 border-b border-stone pb-4"
         role="tablist"
@@ -65,40 +65,55 @@ export function PortfolioGalleryClient({ projects }: { projects: PortfolioProjec
               aria-selected={active}
               onClick={() => setSelected(cat)}
               className={cn(
-                'text-xs tracking-wide transition-colors',
-                active ? 'font-medium text-charcoal underline underline-offset-8' : 'text-muted hover:text-charcoal'
+                'relative pb-1 text-xs tracking-wide transition-colors duration-300',
+                active ? 'font-medium text-charcoal' : 'text-muted hover:text-charcoal'
               )}
             >
               {cat}
+              <span
+                className={cn(
+                  'absolute inset-x-0 -bottom-[17px] h-[1.5px] origin-left bg-charcoal transition-transform duration-300 ease-editorial',
+                  active ? 'scale-x-100' : 'scale-x-0'
+                )}
+              />
             </button>
           );
         })}
       </div>
 
-      {/* Clean uniform 3-column grid */}
+      {/* Staggered animated 3-column grid */}
       {filtered.length === 0 ? (
         <div className="py-20 text-center">
           <p className="font-serif text-2xl text-muted">No stories in this category yet.</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-3">
+        <div key={selected} className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((project, idx) => (
-            <article key={project.id} className="group">
-              <div className="relative aspect-[4/3] overflow-hidden bg-stone/30">
+            <article
+              key={project.id}
+              style={{ animationDelay: `${Math.min(idx, 8) * 65}ms` }}
+              className="group animate-card-enter"
+            >
+              <div
+                data-cursor="View Story"
+                className="relative aspect-[4/3] overflow-hidden bg-stone/30"
+              >
                 <Link href={`/stories/${project.slug}`} className="block h-full w-full">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={project.cover_image}
                     alt={project.title}
                     loading="lazy"
-                    className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.03]"
+                    decoding="async"
+                    className="h-full w-full object-cover transition-transform duration-[900ms] ease-editorial group-hover:scale-[1.06]"
                   />
                 </Link>
                 <button
                   type="button"
+                  data-cursor="Expand"
                   onClick={() => setLightboxIndex(idx)}
                   aria-label={`View ${project.title} full screen`}
-                  className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center bg-charcoal/70 text-ivory opacity-0 transition-opacity hover:bg-charcoal group-hover:opacity-100"
+                  className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center bg-charcoal/70 text-ivory opacity-0 transition-all duration-300 hover:bg-charcoal group-hover:opacity-100"
                 >
                   <Maximize2 className="h-3.5 w-3.5" />
                 </button>
